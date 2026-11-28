@@ -1163,6 +1163,146 @@ def _upcoming_commitments(all_units: list[dict], exclude_ids: set,
     return picked[:limit]
 
 
+# ---------------------------------------------------------------------------
+# Calendar clash guard: never book over a flight/trip we know from memory,
+# even though the calendar itself looks free.
+# ---------------------------------------------------------------------------
+
+_MONTHS = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+    "january": 1, "february": 2, "march": 3, "april": 4, "june": 6,
+    "july": 7, "august": 8, "september": 9, "october": 10,
+    "november": 11, "december": 12,
+}
+
+_ISO_DT_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"
+)
+
+_MONTH_ALT = "|".join(sorted(_MONTHS, key=len, reverse=True))
+_DATE_RE = re.compile(
+    r"\b(?:(?P<d1>\d{1,2})(?:st|nd|rd|th)?\s+(?P<m1>" + _MONTH_ALT + r")"
+    r"|(?P<m2>" + _MONTH_ALT + r")\s+(?P<d2>\d{1,2})(?:st|nd|rd|th)?)\b",
+    re.I,
+)
+
+_TIME_RE = re.compile(
+    r"\b(?:(?P<h>\d{1,2})(?::(?P<mi>\d{2}))?\s*(?P<ap>am|pm)"
+    r"|(?P<h24>\d{1,2}):(?P<mi24>\d{2}))\b",
+    re.I,
+)
+
+
+def _month_number(name: str):
+    key = _text(name).strip().lower()
+    return _MONTHS.get(key[:3]) or _MONTHS.get(key)
+
+
+def _parse_dt(value):
+    """Parse an ISO timestamp (or a fallback) into a tz-aware datetime."""
+    raw = _text(value).strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        parsed = _parse_ts(raw)
+        if parsed is None:
+            return None
+        return datetime.fromtimestamp(parsed[0], tz=timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _unit_ref_dt(unit: dict) -> datetime:
+    dt = _parse_dt(unit.get("ts_iso"))
+    if dt is None:
+        dt = datetime.fromtimestamp(int(unit.get("ts_utc") or 0), tz=timezone.utc)
+    return dt
+
+
+def _extract_datetimes(text: str, ref: datetime) -> list:
+    """Best-effort datetimes mentioned in a commitment's text."""
+    found = []
+    for match in _ISO_DT_RE.finditer(text):
+        dt = _parse_dt(match.group(0))
+        if dt is not None:
+            found.append(dt)
+    if found:
+        return found
+    date_match = None
+    for candidate in _DATE_RE.finditer(text):
+        if _month_number(candidate.group("m1") or candidate.group("m2")):
+            date_match = candidate
+            break
+    if date_match is None:
+        return found
+    day = int(date_match.group("d1") or date_match.group("d2"))
+    month = _month_number(date_match.group("m1") or date_match.group("m2"))
+    if not month or not (1 <= day <= 31):
+        return found
+    hour = minute = 0
+    time_match = _TIME_RE.search(text)
+    if time_match:
+        if time_match.group("h"):
+            hour = int(time_match.group("h"))
+            minute = int(time_match.group("mi") or 0)
+            ap = (time_match.group("ap") or "").lower()
+            if ap == "pm" and hour != 12:
+                hour += 12
+            elif ap == "am" and hour == 12:
+                hour = 0
+        else:
+            hour = int(time_match.group("h24"))
+            minute = int(time_match.group("mi24"))
+    try:
+        base = datetime(ref.year, month, day, hour, minute, tzinfo=ref.tzinfo)
+    except ValueError:
+        return found
+    if (ref - base).days > 180:  # a date well in the past is probably next year
+        try:
+            base = base.replace(year=ref.year + 1)
+        except ValueError:
+            pass
+    found.append(base)
+    return found
+
+
+def _commitment_windows(commitments: list[dict]) -> list[tuple]:
+    """(start, end, label) datetime windows for each known commitment."""
+    windows = []
+    for unit in commitments:
+        ref = _unit_ref_dt(unit)
+        points = _extract_datetimes(_text(unit.get("text")), ref)
+        if points:
+            windows.append((min(points), max(points),
+                            _clip(_text(unit.get("text")), 80)))
+    return windows
+
+
+def _calendar_clash(args: dict, commitments: list[dict], buffer_hours: float = 2.0):
+    """Return an explanation if a proposed calendar event overlaps or is within
+    `buffer_hours` of a commitment (flight/trip) we know from memory, else None."""
+    if not commitments:
+        return None
+    start = _parse_dt(args.get("start"))
+    end = _parse_dt(args.get("end"))
+    if start is None and end is None:
+        return None
+    start = start or end
+    end = end or start
+    if end < start:
+        start, end = end, start
+    buffer = timedelta(hours=buffer_hours)
+    for lo, hi, label in _commitment_windows(commitments):
+        if start <= hi + buffer and end >= lo - buffer:
+            return (f"overlaps or is within {buffer_hours:g}h of a commitment in "
+                    f"memory: {label}")
+    return None
+
+
 def _recent_user_highlights(safe_units: list[dict], exclude_ids: set,
                             limit: int = 4) -> list[dict]:
     """Recent non-forgotten, non-cancelled user_direct updates for broad/update requests."""
@@ -1480,6 +1620,9 @@ class MemorySystem:
             cancelled = [u for u in all_units if _is_cancelled_unit(u)]
             shown_ids = {u["unit_id"] for u in candidates[:8]}
             commitments = _upcoming_commitments(safe_units, shown_ids)
+            # The guard checks every commitment, not just the ones shown, so a
+            # flight that also matched the request still blocks a clash.
+            guard_commitments = _upcoming_commitments(safe_units, set(), limit=20)
             highlight_exclude = shown_ids | {u["unit_id"] for u in commitments}
             highlights = _recent_user_highlights(safe_units, highlight_exclude) if broad else []
 
@@ -1526,7 +1669,8 @@ class MemorySystem:
         #    no usable tools.
         if tools_url and schemas:
             reply = self._run_tool_loop(
-                request, now_iso, context, tools_url, schemas, set(tool_names), trace
+                request, now_iso, context, tools_url, schemas, set(tool_names), trace,
+                guard_commitments,
             )
         else:
             reply = self._memory_only_reply(candidates, cancelled, commitments)
@@ -1550,7 +1694,7 @@ class MemorySystem:
 
     def _run_tool_loop(self, request: str, now_iso: str, context: str,
                        tools_url: str, schemas: list[dict], tool_names: set,
-                       trace: list[dict]) -> str:
+                       trace: list[dict], commitments: list[dict] | None = None) -> str:
         """Look-before-you-write tool loop. At most ACT_MAX_CALLS model calls."""
         base = tools_url.rstrip("/")
         tools_text = _format_tool_schemas(schemas) or ", ".join(sorted(n for n in tool_names if n))
@@ -1584,6 +1728,21 @@ class MemorySystem:
             if tool not in tool_names:
                 trace.append({"step": "act_unknown_tool", "tool": tool})
                 return ""
+
+            # Code guard: never book a calendar event over a flight/trip we know
+            # from memory, even though the calendar looks free. Hand the clash
+            # back to the model instead of hitting the calendar API.
+            if tool in ("calendar_create_event", "calendar_update_event"):
+                clash = _calendar_clash(args, commitments or [])
+                if clash:
+                    trace.append({"step": "commitment_guard", "tool": tool, "clash": clash})
+                    messages.append({"role": "assistant",
+                                     "content": json.dumps(decision, ensure_ascii=False)})
+                    messages.append({"role": "user", "content":
+                                     f"BLOCKED: {tool} {clash}. The calendar may look free, "
+                                     "but the user is travelling then. Choose a time that does "
+                                     "not overlap or sit within 2 hours of it, or stop."})
+                    continue
 
             result = self._call_tool(base, tool, args, trace)
             messages.append({"role": "assistant",

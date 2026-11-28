@@ -41,6 +41,13 @@ class _ToolsHandler(BaseHTTPRequestHandler):
                     "name": "tasks_get", "description": "Get a task",
                     "parameters": {"type": "object", "properties": {"key": {"type": "string"}},
                                    "required": ["key"]}}},
+                {"type": "function", "function": {
+                    "name": "calendar_create_event", "description": "Create an event",
+                    "parameters": {"type": "object",
+                                   "properties": {"title": {"type": "string"},
+                                                  "start": {"type": "string"},
+                                                  "end": {"type": "string"}},
+                                   "required": ["title", "start", "end"]}}},
             ],
             "clock": 0,
         })
@@ -187,6 +194,48 @@ class ActTest(unittest.TestCase):
         self.assertIn("OTHER COMMITMENTS/EVENTS IN MEMORY", system)
         self.assertIn("flight", system.lower())
         self.assertIn("skip", system.lower())
+
+    # -- calendar clash guard ----------------------------------------------
+    def test_act_blocks_calendar_event_over_flight(self) -> None:
+        """A calendar event overlapping a flight in memory is blocked, not booked."""
+        self.ms.add_message({
+            "id": "m025", "ts": "2026-11-02T10:00:00+05:30", "type": "chat", "turns": [
+                {"role": "user",
+                 "content": "Booked my flight for Jaipur, Friday 13th Nov, 6:15 pm from BLR."}]})
+
+        prompts = []
+        decisions = [
+            # Overlaps the 6:15 pm flight -> must be blocked by the code guard.
+            {"tool": "calendar_create_event",
+             "args": {"title": "1:1", "start": "2026-11-13T18:00:00+05:30",
+                      "end": "2026-11-13T19:00:00+05:30"}},
+            # Far from the flight -> allowed through.
+            {"tool": "calendar_create_event",
+             "args": {"title": "1:1", "start": "2026-11-10T10:00:00+05:30",
+                      "end": "2026-11-10T11:00:00+05:30"}},
+            {"done": True, "reply": "Booked the 1:1 on the 10th to avoid your flight."},
+        ]
+
+        def fake_llm(messages, max_tokens=400, temperature=0.1, timeout=20):
+            prompts.append(json.dumps(messages))
+            return json.dumps(decisions[min(len(prompts) - 1, len(decisions) - 1)])
+
+        self.ms.llm_fn = fake_llm
+        result = self.ms.act("Book a 1:1 on Friday evening",
+                             {"tools_url": self.tools_url, "apps": ["calendar"]})
+
+        steps = [s["step"] for s in result["trace"]]
+        self.assertIn("commitment_guard", steps)
+
+        # Only the safe create reached the calendar; the clashing one did not.
+        creates = [args for path, args in _ToolsHandler.seen_post
+                   if path == "/tools/calendar_create_event"]
+        self.assertEqual(len(creates), 1, creates)
+        self.assertIn("2026-11-10", creates[0]["start"])
+
+        # The model was told why the first attempt was blocked.
+        self.assertIn("blocked", " ".join(prompts).lower())
+        self.assertIn("commitment in memory", " ".join(prompts).lower())
 
     # -- forgetting ---------------------------------------------------------
     def test_act_suppresses_forgotten_topics(self) -> None:
