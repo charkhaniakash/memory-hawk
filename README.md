@@ -9,6 +9,29 @@ each step ends with a check so you know it worked.
 
 ---
 
+## Run this submission
+
+**Stack:** Python standard library only (no third-party packages); SQLite with **FTS5** for
+retrieval; every model call uses `deepseek/deepseek-v4.1-flash` through `OPENAI_BASE_URL`
+(OpenRouter, or the evaluation proxy).
+
+**Locally:**
+
+```bash
+cp .env.example .env      # then set OPENAI_API_KEY
+python3 server.py         # serves memory.py on http://localhost:8000
+```
+
+**With Docker Compose:**
+
+```bash
+docker compose up --build   # builds and serves the memory service on port 8000
+```
+
+Configuration is read from the environment: `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `MODEL`.
+
+---
+
 ## 1. Install the prerequisites
 
 You need: **Git**, **Python 3.10+**, **Docker Desktop**, a **GitHub account**, and the AI
