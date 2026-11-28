@@ -434,5 +434,40 @@ class AnswerTest(unittest.TestCase):
         self.assertIn("m002", [e["message_id"] for e in result["evidence"]])
 
 
+    def test_context_resolves_speaker_to_entity(self) -> None:
+        """A speaker_key matching a person entity shows as 'Name (@handle)'."""
+        self.ms.add_message({
+            "id": "m040", "ts": "2026-11-04T09:00:00+05:30", "type": "event",
+            "source": "inbound", "op": "add_person",
+            "data": {"name": "Kavya Menon", "slack": "@kavya.m",
+                     "email": "kavya.menon@example.com"}})
+        self.ms.add_message({
+            "id": "m021", "ts": "2026-11-04T10:00:00+05:30", "type": "event",
+            "source": "inbound", "op": "add_message",
+            "data": {"from": "@kavya.m", "text": "Can you review my ledger-sync PR?",
+                     "channel": "#payments-team"}})
+
+        captured = {}
+        original = self.ms.llm_fn
+
+        def fake_llm(messages, max_tokens=350, temperature=0.1, timeout=20):
+            captured["prompt"] = messages[-1]["content"]
+            return json.dumps({
+                "answer": "Kavya Menon asked you to review her PR.",
+                "evidence": [{"message_id": "m021"}], "unknown": False})
+
+        self.ms.llm_fn = fake_llm
+        try:
+            result = self.ms.answer("Did anyone ask me for a review?")
+        finally:
+            self.ms.llm_fn = original
+
+        # The prompt the model sees names the person, not just the handle.
+        self.assertIn("Kavya Menon (@kavya.m)", captured["prompt"])
+        # Evidence attribution is resolved too.
+        self.assertIn("Kavya Menon (@kavya.m)",
+                      [e.get("speaker") for e in result["evidence"]])
+
+
 if __name__ == "__main__":
     unittest.main()

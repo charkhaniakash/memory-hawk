@@ -674,6 +674,88 @@ def _suppress_forgotten(candidates: list[dict],
     return [unit for unit in candidates if unit["unit_id"] not in blocked]
 
 
+def _person_entity_key(slack: str, email: str, name: str) -> str:
+    basis = slack or email or name
+    return "person:" + basis.lstrip("@").lower().replace(" ", "_")
+
+
+def _upsert_person_entity(conn: sqlite3.Connection, message_id: str, data: dict) -> None:
+    """Store a person's name, Slack handle and email so handles map to names."""
+    name = _text(data.get("name")).strip()
+    slack = _text(data.get("slack")).strip()
+    email = _text(data.get("email")).strip()
+    if not (name or slack or email):
+        return
+    aliases: list[str] = []
+    for value in (name, slack, email):
+        if value and value not in aliases:
+            aliases.append(value)
+    for value in (slack, email):
+        bare = value.lstrip("@")
+        if bare and bare not in aliases:
+            aliases.append(bare)
+    attrs = {k: _text(data.get(k)).strip() for k in ("title", "team")
+             if _text(data.get(k)).strip()}
+    conn.execute(
+        "INSERT INTO entities(entity_key, entity_type, name, aliases_json, attributes_json, "
+        "status, source_message_id, created_at) "
+        "VALUES(?, 'person', ?, ?, ?, 'active', ?, ?) "
+        "ON CONFLICT(entity_key) DO UPDATE SET name=excluded.name, "
+        "aliases_json=excluded.aliases_json, attributes_json=excluded.attributes_json, "
+        "source_message_id=excluded.source_message_id",
+        (
+            _person_entity_key(slack, email, name),
+            name or slack or email,
+            json.dumps(aliases, ensure_ascii=False),
+            json.dumps(attrs, ensure_ascii=False),
+            message_id,
+            int(time.time()),
+        ),
+    )
+
+
+def _load_entities(conn: sqlite3.Connection) -> dict[str, str]:
+    """Map every person alias (handle/email/name) -> 'Name (@handle)'."""
+    mapping: dict[str, str] = {}
+    try:
+        rows = conn.execute(
+            "SELECT name, aliases_json FROM entities WHERE status = 'active'"
+        ).fetchall()
+    except sqlite3.Error:
+        return mapping
+    for row in rows:
+        name = _text(row["name"]).strip()
+        try:
+            aliases = json.loads(row["aliases_json"] or "[]")
+        except Exception:
+            aliases = []
+        if not isinstance(aliases, list):
+            aliases = []
+        aliases = [_text(a).strip() for a in aliases if _text(a).strip()]
+        handle = next((a for a in aliases if a.startswith("@")), "")
+        if not handle:
+            handle = next((a for a in aliases if "@" in a), "")
+        display = f"{name} ({handle})" if (name and handle) else (name or handle)
+        if not display:
+            continue
+        for alias in aliases:
+            for variant in (alias, alias.lstrip("@"), alias.lower(), alias.lstrip("@").lower()):
+                if variant:
+                    mapping.setdefault(variant, display)
+    return mapping
+
+
+def _speaker_label(speaker_key, entities: dict[str, str] | None) -> str:
+    """Resolve a speaker_key to 'Name (@handle)' when it matches a known entity."""
+    raw = _text(speaker_key).strip()
+    if not raw or not entities:
+        return raw
+    for variant in (raw, raw.lstrip("@"), raw.lower(), raw.lstrip("@").lower()):
+        if variant in entities:
+            return entities[variant]
+    return raw
+
+
 def _all_units(conn: sqlite3.Connection) -> list[dict]:
     rows = conn.execute(
         "SELECT u.unit_id, u.message_id, u.role, u.speaker_key, u.kind, u.text, "
@@ -749,7 +831,8 @@ def _retrieve(conn: sqlite3.Connection, question: str, now_ts: int):
     return candidates[:40], terms, broad, recency
 
 
-def _build_answer_prompt(question: str, now_iso: str, candidates: list[dict]):
+def _build_answer_prompt(question: str, now_iso: str, candidates: list[dict],
+                         entities: dict[str, str] | None = None):
     prefix = f"CURRENT TIME: {now_iso}\nQUESTION: {question}\n\nMEMORIES:\n"
     used = _approx_tokens(ANSWER_SYSTEM_PROMPT) + _approx_tokens(prefix)
     lines: list[str] = []
@@ -759,7 +842,7 @@ def _build_answer_prompt(question: str, now_iso: str, candidates: list[dict]):
         if len(lines) >= ANSWER_MAX_UNITS:
             break
         role = unit["role"]
-        speaker = unit.get("speaker_key") or role
+        speaker = _speaker_label(unit.get("speaker_key"), entities) or role
         trust = unit["trust_level"]
         line = (
             f'[{unit["message_id"]}] {unit["ts_iso"]} '
@@ -842,7 +925,8 @@ def _parse_answer(raw: str, packed_ids: set[str]) -> tuple[str, list, bool]:
     return "", [], True
 
 
-def _assemble_evidence(packed: list[dict], cited: list, limit: int = EVIDENCE_LIMIT):
+def _assemble_evidence(packed: list[dict], cited: list, limit: int = EVIDENCE_LIMIT,
+                       entities: dict[str, str] | None = None):
     by_message: dict[str, list[dict]] = {}
     by_unit: dict[str, dict] = {}
     for unit in packed:
@@ -872,7 +956,8 @@ def _assemble_evidence(packed: list[dict], cited: list, limit: int = EVIDENCE_LI
         best = max(by_message[message_id], key=lambda u: u["score"])
         meta = cited_meta.get(message_id, {})
         role = best["role"] or _text(meta.get("role")).strip()
-        speaker = best.get("speaker_key") or _text(meta.get("speaker")).strip() or role
+        speaker = (_speaker_label(best.get("speaker_key"), entities)
+                   or _text(meta.get("speaker")).strip() or role)
         evidence.append({
             "message_id": message_id,
             "text": _clip(best["text"], 500),
@@ -1097,21 +1182,28 @@ def _recent_user_highlights(safe_units: list[dict], exclude_ids: set,
 
 def _memory_context(candidates: list[dict], cancelled: list[dict], forgotten: list[str],
                     commitments: list[dict] | None = None,
-                    highlights: list[dict] | None = None) -> str:
+                    highlights: list[dict] | None = None,
+                    entities: dict[str, str] | None = None) -> str:
     """A compact, token-cheap summary of the relevant memory for the act prompt."""
+    def who(unit: dict) -> str:
+        speaker = _speaker_label(unit.get("speaker_key"), entities)
+        return f"{speaker} | " if speaker else ""
+
     lines: list[str] = []
     for unit in candidates[:8]:
-        lines.append(f"- [{unit['message_id']}] {unit['trust_level']}: {_clip(unit['text'], 200)}")
+        lines.append(f"- [{unit['message_id']}] {who(unit)}{unit['trust_level']}: "
+                     f"{_clip(unit['text'], 200)}")
     if commitments:
         lines.append("- OTHER COMMITMENTS/EVENTS IN MEMORY "
                      "(surface even if unrelated to the request):")
         for unit in commitments[:6]:
-            lines.append(f"  - [{unit['message_id']}] {unit['trust_level']}: "
+            lines.append(f"  - [{unit['message_id']}] {who(unit)}{unit['trust_level']}: "
                          f"{_clip(unit['text'], 200)}")
     if highlights:
         lines.append("- RECENT USER HIGHLIGHTS:")
         for unit in highlights[:4]:
-            lines.append(f"  - [{unit['message_id']}] {_clip(unit['text'], 150)}")
+            lines.append(f"  - [{unit['message_id']}] {who(unit)}"
+                         f"{_clip(unit['text'], 150)}")
     if cancelled:
         lines.append("- CANCELLED/COMPLETED: "
                      + "; ".join(_clip(_text(u.get("text")), 80) for u in cancelled[:5]))
@@ -1226,6 +1318,11 @@ class MemorySystem:
                     ),
                 )
 
+                if _text(message.get("op")).strip() == "add_person":
+                    data = message.get("data")
+                    if isinstance(data, dict):
+                        _upsert_person_entity(conn, message_id, data)
+
                 for index, unit in enumerate(_build_units(message)):
                     text = (unit.get("text") or "").strip()
                     if not text:
@@ -1287,7 +1384,10 @@ class MemorySystem:
                     "unknown": True,
                 }
 
-            messages, packed, used = _build_answer_prompt(question, latest["ts_iso"], candidates)
+            entities = _load_entities(conn)
+            messages, packed, used = _build_answer_prompt(
+                question, latest["ts_iso"], candidates, entities
+            )
             if not messages:
                 return {
                     "answer": "I don't have enough room to answer from memory.",
@@ -1331,7 +1431,7 @@ class MemorySystem:
         if _ABSTAIN_RE.search(answer_text) and len(answer_text) < 120 and not cited:
             unknown = True
 
-        evidence = [] if unknown else _assemble_evidence(packed, cited)
+        evidence = [] if unknown else _assemble_evidence(packed, cited, entities=entities)
         trace.append({
             "step": "answer",
             "model": MODEL,
@@ -1405,7 +1505,8 @@ class MemorySystem:
                     "trace": trace,
                 }
 
-            context = _memory_context(candidates, cancelled, forgotten, commitments, highlights)
+            context = _memory_context(candidates, cancelled, forgotten, commitments,
+                                      highlights, _load_entities(conn))
 
             # 3. Fetch only the schemas we need (?apps=...).
             apps = _apps_for_request(world.get("apps"), candidates, request)

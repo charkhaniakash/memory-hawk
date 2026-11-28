@@ -293,6 +293,31 @@ class IngestTest(unittest.TestCase):
         self.assertEqual(comment["speaker_key"], "@mohit")
         self.assertEqual(comment["conversation_id"], "doc_oncall")
 
+    def test_add_person_stores_entity(self):
+        """add_person writes the name, Slack handle and email into entities."""
+        self.ingest({
+            "id": "m040",
+            "ts": "2026-11-04T09:00:00+05:30",
+            "type": "event",
+            "source": "inbound",
+            "op": "add_person",
+            "data": {
+                "id": "p_kavya_menon",
+                "name": "Kavya Menon",
+                "slack": "@kavya.m",
+                "email": "kavya.menon@example.com",
+                "title": "Product Manager",
+            },
+        })
+
+        entity = self.one("SELECT * FROM entities WHERE entity_type = 'person'")
+        self.assertIsNotNone(entity)
+        self.assertEqual(entity["name"], "Kavya Menon")
+        aliases = json.loads(entity["aliases_json"])
+        self.assertIn("@kavya.m", aliases)
+        self.assertIn("kavya.menon@example.com", aliases)
+        self.assertIn("kavya.m", aliases)  # handle without the leading @
+
     # -- tasks / reminders -------------------------------------------------
     def test_task_ops(self):
         self.ingest({
