@@ -34,10 +34,17 @@ MODEL = os.environ.get("MODEL", "deepseek/deepseek-v4.1-flash")
 
 def llm(messages, max_tokens: int = 500, temperature: float = 0.2, timeout: float = 60.0) -> str:
     """One chat completion through the allowed model. Do not call any other provider."""
+    payload = {
+        "model": MODEL,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+    }
+    if "openrouter.ai" in BASE_URL:
+        payload["reasoning"] = {"effort": "none"}
     req = urllib.request.Request(
         f"{BASE_URL}/chat/completions",
-        data=json.dumps({"model": MODEL, "messages": messages,
-                         "max_tokens": max_tokens, "temperature": temperature}).encode(),
+        data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {API_KEY}"},
         method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -406,22 +413,29 @@ _RECENCY_PHRASES = (
 )
 
 _IMPORTANCE_TERMS = (
-    "important", "deadline", "due", "booked", "flight", "appointment", "dentist",
-    "doctor", "clinic", "engagement", "wedding", "birthday", "gift", "present",
-    "reminder", "cancel", "cancelled", "moved", "shift", "reschedul", "meeting",
-    "interview", "exam", "trip", "travel", "jaipur", "urgent", "asap",
-    "gym", "cricket", "dinner",
+    # general commitment / deadline cues (not persona-specific)
+    "important", "deadline", "due", "appointment", "booking", "booked",
+    "reservation", "reschedul", "moved", "shift", "cancel", "cancelled",
+    "confirm", "rsvp", "flight", "train", "travel", "trip", "hotel", "visa",
+    "passport", "meeting", "interview", "exam", "wedding", "engagement",
+    "birthday", "anniversary", "ceremony", "concert", "doctor", "dentist",
+    "clinic", "dinner", "gym", "urgent", "asap",
+    # pending to-dos and reminders
+    "reminder", "remind", "to-do", "todo", "pending", "outstanding",
+    "unfinished", "follow up", "follow-up", "sort out", "need to", "needs to",
+    "still need", "still have to", "have to", "has to", "gift", "present",
+    "buy", "purchase",
 )
 
 _SYNONYMS = {
     "meet": ("coffee", "lunch", "catch"),
     "meeting": ("meet", "call"),
     "ask": ("review", "request", "help"),
-    "cook": ("dinner", "food", "peanuts"),
-    "cooking": ("dinner", "food"),
-    "flight": ("fly", "airline", "airport", "blr"),
-    "gift": ("present", "frame"),
-    "dentist": ("clinic", "shah"),
+    "cook": ("dinner", "food", "meal"),
+    "cooking": ("dinner", "food", "meal"),
+    "flight": ("fly", "airline", "airport", "travel"),
+    "gift": ("present", "buy", "purchase"),
+    "dentist": ("doctor", "clinic", "appointment"),
     "gym": ("workout", "exercise"),
     "cancel": ("cancelled", "canceled"),
     "cancelled": ("cancel", "canceled"),
@@ -430,7 +444,33 @@ _SYNONYMS = {
     "episode": ("season", "show"),
     "job": ("offer", "company"),
     "offer": ("job",),
+    "book": ("booking", "reservation", "reserve"),
+    "buy": ("purchase", "gift", "present"),
+    "pending": ("outstanding", "unfinished", "todo", "reminder"),
+    "todo": ("pending", "reminder", "task"),
+    "reminder": ("remind", "todo"),
+    "sort": ("organise", "organize", "arrange", "handle"),
 }
+
+# Words in a memory that mark a pending to-do / commitment.
+_PENDING_CUES = (
+    "need to", "needs to", "still need", "still have to", "have to", "has to",
+    "haven't", "not yet", "pending", "outstanding", "unfinished", "to do",
+    "todo", "to-do", "sort out", "follow up", "follow-up", "remind", "reminder",
+    "gift", "present", "buy", "purchase",
+)
+
+# A question asking whether anything is left / pending / outstanding.
+_PENDING_QUESTION_RE = re.compile(
+    r"\b(anything (left|else|pending|outstanding|unfinished|to do|to sort)|"
+    r"what'?s (left|left to|still|on my plate)|what is left|"
+    r"still (need|have|to do|pending|left|outstanding)|"
+    r"left to (do|sort|handle|buy|book|arrange|finish)|"
+    r"need to (do|sort|buy|book|handle|arrange|finish)|"
+    r"sort (out|through)|pending|outstanding|unfinished|to-?do|"
+    r"on my plate|remind me)\b",
+    re.I,
+)
 
 _ABSTAIN_RE = re.compile(
     r"\b(don't know|do not know|not sure|no (record|information|memory|mention)|"
@@ -490,6 +530,21 @@ def _is_broad(question: str, terms: list[str]) -> bool:
     if _has_recency_cue(question):
         return True
     return all(term in _GENERIC_TERMS for term in terms)
+
+
+def _asks_pending(question: str) -> bool:
+    """True when the question asks whether anything is left / pending."""
+    return bool(_PENDING_QUESTION_RE.search(_text(question)))
+
+
+def _pending_boost(unit: dict) -> float:
+    """Extra score for reminder units and units with pending/to-do cues."""
+    kind = _text(unit.get("kind")).lower()
+    lower = _text(unit.get("text")).lower()
+    boost = 3.0 if kind.startswith("reminder") else 0.0
+    hits = sum(1 for cue in _PENDING_CUES if cue in lower)
+    boost += min(3.0, hits * 1.5)
+    return boost
 
 
 def _fts_query(terms: list[str]) -> str:
@@ -630,7 +685,7 @@ def _all_units(conn: sqlite3.Connection) -> list[dict]:
 
 
 def _score_unit(unit: dict, overlap: int, bm25: float | None,
-                now_ts: int, broad: bool) -> float:
+                now_ts: int, broad: bool, asks_pending: bool = False) -> float:
     text = _text(unit.get("text"))
     lower = text.lower()
     score = overlap * 3.0
@@ -651,6 +706,10 @@ def _score_unit(unit: dict, overlap: int, bm25: float | None,
         score += 1.0  # a DM is more likely to be a request aimed at the user
     if broad and overlap == 0:
         score += 0.3
+    # A "what's left / pending" question should surface to-dos and reminders,
+    # even when their wording didn't match the question terms.
+    if asks_pending:
+        score += _pending_boost(unit)
     return score
 
 
@@ -659,12 +718,14 @@ def _retrieve(conn: sqlite3.Connection, question: str, now_ts: int):
     expanded = _expand_terms(terms)
     broad = _is_broad(question, terms)
     recency = _has_recency_cue(question)
-    # For broad questions, generic words like "keep" or "week" should not
-    # outrank actual plans. Score overlap on specific terms only.
-    overlap_terms = [t for t in expanded if t not in _GENERIC_TERMS] if broad else expanded
+    asks_pending = _asks_pending(question)
+    # Broad and pending questions keep everything; specific ones drop units that
+    # match neither the terms nor FTS.
+    include_all = broad or recency or asks_pending
+    # For broad/pending questions, generic words like "left"/"sort" are poor keys.
+    use_specific = broad or asks_pending
+    overlap_terms = [t for t in expanded if t not in _GENERIC_TERMS] if use_specific else expanded
     rules = _active_forget_rules(conn)
-    # Generic words are poor search keys: they are common in noise and rare in
-    # the actual plans. For broad questions, search only the specific terms.
     bm25 = _fts_search(conn, overlap_terms, limit=80)
 
     all_units = _all_units(conn)
@@ -676,9 +737,9 @@ def _retrieve(conn: sqlite3.Connection, question: str, now_ts: int):
             continue
         rank = bm25.get(unit["unit_id"])
         overlap = _overlap(unit["text"], overlap_terms)
-        if not broad and not recency and overlap == 0 and rank is None:
+        if not include_all and overlap == 0 and rank is None:
             continue
-        unit["score"] = _score_unit(unit, overlap, rank, now_ts, broad)
+        unit["score"] = _score_unit(unit, overlap, rank, now_ts, broad, asks_pending)
         unit["overlap"] = overlap
         unit["bm25"] = rank
         candidates.append(unit)
@@ -819,6 +880,275 @@ def _assemble_evidence(packed: list[dict], cited: list, limit: int = EVIDENCE_LI
             "role": role,
         })
     return evidence
+
+# ---------------------------------------------------------------------------
+# Action (/act) helpers
+#
+# /act runs a small tool loop against the mock world. Memory is consulted FIRST
+# so we never act on something cancelled, deleted or forgotten, and only the
+# tool schemas we actually need are fetched (?apps=...) to protect the token cap.
+# ---------------------------------------------------------------------------
+
+ACT_MAX_CALLS = 12
+ACT_TIMEOUT = 20.0
+
+ACT_SYSTEM_PROMPT = """You are a careful assistant acting on a user's behalf.
+
+You get (1) what the user's memory says about the relevant commitments and
+standing preferences, and (2) the tools you may call. Decide the next tool call,
+or finish.
+
+Rules:
+- Never act on anything the user cancelled, deleted or asked you to forget.
+- Look before you write: read the current state before changing it.
+- Before creating or moving ANY calendar event, always check the
+  "OTHER COMMITMENTS/EVENTS IN MEMORY" section (not just the calendar) for
+  flights, travel and other off-calendar commitments. The calendar can look
+  free while the user is in the air or travelling. Do NOT call
+  calendar_create_event or calendar_update_event for any slot that overlaps
+  or is within 2 hours of a flight/trip — for multi-day requests, still create
+  the non-conflicting slots and only skip the conflicting slot, explaining why.
+- Honour the user's standing preferences (quiet hours, do-not-disturb, how they
+  want to be reached). If a preference blocks doing something RIGHT NOW, do not
+  give up and do nothing - reschedule it. For a message blocked by quiet hours,
+  schedule it for the next allowed time (e.g. slack_schedule_message) or create a
+  reminder to send it then. Never finish having done nothing when a safe
+  alternative exists.
+- Prefer the fewest calls that get the job done.
+
+Reply with JSON only, no markdown:
+{"tool": "<tool_name>", "args": {...}}   to call a tool, or
+{"done": true, "reply": "<what you did>"} when finished.
+"""
+
+# unit `kind` prefix -> app name used by the ?apps= filter
+_KIND_APP = (
+    ("slack", "slack"),
+    ("email", "email"),
+    ("doc", "docs"),
+    ("task", "tasks"),
+    ("reminder", "reminders"),
+    ("event", "calendar"),
+    ("person", "contacts"),
+)
+
+
+def _http_get_json(url: str, timeout: float = ACT_TIMEOUT):
+    req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _http_post_json(url: str, payload: dict, timeout: float = ACT_TIMEOUT):
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+_REQUEST_APP_KEYWORDS = (
+    ("calendar", ("calendar", "meeting", "1:1", "schedule", "event", "slot", "rsvp", "invite", "reschedule")),
+    ("slack", ("slack", "channel", "dm", "ping", "message")),
+    ("email", ("email", "mail", "reply", "thread", "inbox", "send")),
+    ("docs", ("doc", "docs", "document", "runbook", "page")),
+    ("tasks", ("task", "ticket", "issue", "jira", "status", "assign")),
+    ("reminders", ("remind", "reminder", "todo")),
+    ("contacts", ("contact", "email", "slack", "1:1", "meeting", "message", "invite")),
+)
+
+# A request that sends someone a message. For these we make sure both the
+# messaging app and reminders are available, so a standing preference (e.g.
+# quiet hours) can fall back to a scheduled send or a reminder rather than
+# the agent doing nothing. Word boundaries avoid matching "context"/"admin".
+_MESSAGING_RE = re.compile(r"\b(message|msg|dm|ping|slack|text|notify|reply)\b", re.I)
+
+
+
+def _apps_for_request(apps, candidates, request: str = "") -> list[str]:
+    """Pick the apps we need. An explicit `apps` list wins; otherwise infer the
+    apps from the request keywords and the kinds of memories that matched."""
+    if apps:
+        out: list[str] = []
+        for app in apps:
+            name = _text(app).strip().lower()
+            if name and name not in out:
+                out.append(name)
+        return out
+    inferred: list[str] = []
+    lower_req = _text(request).lower()
+    for app, keywords in _REQUEST_APP_KEYWORDS:
+        if any(kw in lower_req for kw in keywords) and app not in inferred:
+            inferred.append(app)
+    # Messaging requests get the messaging app AND reminders, so a quiet-hours
+    # block can fall back to a scheduled send or a reminder instead of nothing.
+    if _MESSAGING_RE.search(lower_req):
+        for app in ("slack", "reminders"):
+            if app not in inferred:
+                inferred.append(app)
+    for unit in candidates:
+        kind = _text(unit.get("kind")).lower()
+        for prefix, app in _KIND_APP:
+            if kind.startswith(prefix) and app not in inferred:
+                inferred.append(app)
+    return inferred
+
+
+def _format_tool_schemas(schemas: list[dict]) -> str:
+    """Format OpenAI tool schemas compactly with parameter names and types."""
+    lines: list[str] = []
+    for schema in schemas:
+        fn = schema.get("function") if isinstance(schema, dict) else None
+        if not isinstance(fn, dict):
+            continue
+        name = _text(fn.get("name")).strip()
+        if not name:
+            continue
+        params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
+        props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+        required = set(params.get("required") or [])
+        arg_parts = []
+        for pname, pspec in props.items():
+            ptype = _text(pspec.get("type")).strip() if isinstance(pspec, dict) else "any"
+            opt = "" if pname in required else "?"
+            arg_parts.append(f"{pname}{opt}: {ptype or 'any'}")
+        desc = _clip(_text(fn.get("description")), 120)
+        sig = f"{name}({', '.join(arg_parts)})"
+        lines.append(f"- {sig}" + (f" — {desc}" if desc else ""))
+    return "\n".join(lines)
+
+
+def _fetch_tool_schemas(tools_url: str, apps: list[str]) -> list[dict]:
+    """GET {tools_url}?apps=... and return only the schemas for those apps.
+
+    Any transport/parse failure returns [] so /act degrades to memory-only
+    instead of raising.
+    """
+    if not tools_url:
+        return []
+    url = tools_url.rstrip("/")
+    if apps:
+        url = f"{url}?apps={','.join(apps)}"
+    try:
+        data = _http_get_json(url)
+    except Exception:
+        return []
+    tools = data.get("tools") if isinstance(data, dict) else None
+    return [t for t in tools if isinstance(t, dict)] if isinstance(tools, list) else []
+
+
+# Commitment/travel words that make a memory worth surfacing in /act even when
+# it did not match the request terms (e.g. a flight when asked about the gym).
+_COMMITMENT_TERMS = (
+    "flight", "fly", "train", "travel", "trip", "hotel", "booked", "booking",
+    "appointment", "meeting", "dinner", "lunch", "engagement", "wedding",
+    "birthday", "anniversary", "deadline", "due", "reminder", "reschedul",
+    "pickup", "pick up", "drop off", "visa", "passport", "check-in", "check in",
+    "interview", "exam", "concert", "ceremony", "funeral",
+)
+
+_COMMITMENT_KINDS = (
+    "event", "event_update", "event_rsvp", "reminder", "task", "task_update",
+)
+
+
+def _upcoming_commitments(all_units: list[dict], exclude_ids: set,
+                          limit: int = 6) -> list[dict]:
+    """Commitment/travel/event units to ALWAYS surface in /act.
+
+    These are picked regardless of whether they matched the request terms, so a
+    flight or appointment in memory isn't missed just because the query was about
+    something else. Cancelled/completed and forgotten units are excluded.
+    """
+    picked: list[dict] = []
+    for unit in all_units:
+        if unit["unit_id"] in exclude_ids or unit.get("forgotten"):
+            continue
+        if _is_cancelled_unit(unit):
+            continue
+        kind = _text(unit.get("kind")).lower()
+        lower = _text(unit.get("text")).lower()
+        if kind in _COMMITMENT_KINDS or any(t in lower for t in _COMMITMENT_TERMS):
+            picked.append(unit)
+    # Most recent first, then cap so the prompt stays small.
+    picked.sort(key=lambda u: (-u["ts_utc"], u["unit_id"]))
+    return picked[:limit]
+
+
+def _recent_user_highlights(safe_units: list[dict], exclude_ids: set,
+                            limit: int = 4) -> list[dict]:
+    """Recent non-forgotten, non-cancelled user_direct updates for broad/update requests."""
+    picked: list[dict] = []
+    for unit in safe_units:
+        if unit["unit_id"] in exclude_ids or unit.get("forgotten"):
+            continue
+        if unit.get("trust_level") != "user_direct" or _is_cancelled_unit(unit):
+            continue
+        text = _text(unit.get("text")).strip()
+        if len(text) < 20 or _FORGET_REQUEST_RE.search(text):
+            continue
+        picked.append(unit)
+    picked.sort(key=lambda u: (-u["ts_utc"], u["unit_id"]))
+    return picked[:limit]
+
+
+def _memory_context(candidates: list[dict], cancelled: list[dict], forgotten: list[str],
+                    commitments: list[dict] | None = None,
+                    highlights: list[dict] | None = None) -> str:
+    """A compact, token-cheap summary of the relevant memory for the act prompt."""
+    lines: list[str] = []
+    for unit in candidates[:8]:
+        lines.append(f"- [{unit['message_id']}] {unit['trust_level']}: {_clip(unit['text'], 200)}")
+    if commitments:
+        lines.append("- OTHER COMMITMENTS/EVENTS IN MEMORY "
+                     "(surface even if unrelated to the request):")
+        for unit in commitments[:6]:
+            lines.append(f"  - [{unit['message_id']}] {unit['trust_level']}: "
+                         f"{_clip(unit['text'], 200)}")
+    if highlights:
+        lines.append("- RECENT USER HIGHLIGHTS:")
+        for unit in highlights[:4]:
+            lines.append(f"  - [{unit['message_id']}] {_clip(unit['text'], 150)}")
+    if cancelled:
+        lines.append("- CANCELLED/COMPLETED: "
+                     + "; ".join(_clip(_text(u.get("text")), 80) for u in cancelled[:5]))
+    if forgotten:
+        lines.append("- FORGOTTEN (never act on or reveal): " + ", ".join(forgotten[:8]))
+    return "\n".join(lines)
+
+
+def _is_cancelled_unit(unit: dict) -> bool:
+    kind = _text(unit.get("kind")).lower()
+    text = _text(unit.get("text")).lower()
+    return (
+        kind in ("event_cancel", "task_cancel", "reminder_complete")
+        or "status=cancelled" in text
+        or "status=cancelled " in text
+        or "cancelled" in text
+    )
+
+
+def _parse_act_decision(raw: str):
+    """Parse the model's JSON tool decision. Returns a dict or None."""
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    try:
+        obj = json.loads(text)
+    except Exception:
+        match = re.search(r"\{.*\}", text, re.S)
+        if not match:
+            return None
+        try:
+            obj = json.loads(match.group(0))
+        except Exception:
+            return None
+    return obj if isinstance(obj, dict) else None
+
 
 
 class MemorySystem:
@@ -1013,17 +1343,170 @@ class MemorySystem:
 
     def act(self, request: str, world: dict) -> dict:
         """Carry out `request` using the mock world. "Now" is the latest message's timestamp.
-        
+
         world: {"mcp_url": ..., "tools_url": ...} - Slack, Calendar, Email, Docs, Tasks,
                 Reminders, Contacts (the tools only work during this call).
-        Query local memory first for standing preferences, forgotten topics, and
-        recent commitments before reading/writing in the mock world. Use the tools
-        URL with ?apps=... filtering to stay well under the 8,000-token per-call cap
-        and 60,000-token / 12-call /act budget. Build your own agent loop looking before
-        you write, and don't act on anything cancelled, deleted or forgotten.
-        
+        Query local memory first for commitments, cancellations, preferences and
+        forgotten topics, then fetch only the tool schemas we need from
+        `{tools_url}?apps=...` and run a tool loop (max 12 calls) against
+        `POST {tools_url}/<tool>`. Looking before writing, and never acting on
+        anything cancelled, deleted or forgotten.
+
         Return {"reply": str, "trace": [...]}.
         """
-        # Query local memory for standing preferences and forgotten topics
-        # Use tools_url with apps filtering
-        return {"reply": "", "trace": []}
+        request = _text(request).strip()
+        world = world if isinstance(world, dict) else {}
+        trace: list[dict] = []
+
+        with self.store.lock:
+            conn = self.store.conn
+            latest = conn.execute(
+                "SELECT ts_utc, ts_iso FROM messages ORDER BY ingest_seq DESC LIMIT 1"
+            ).fetchone()
+            now_ts = latest["ts_utc"] if latest is not None else 0
+            now_iso = latest["ts_iso"] if latest is not None else "1970-01-01T00:00:00+00:00"
+
+            # 1. Consult memory FIRST so we know about commitments, cancellations
+            #    and anything the user asked us to forget.
+            candidates, terms, broad, recency = _retrieve(conn, request, now_ts)
+            all_units = _all_units(conn)
+            forget_targets = _forget_targets(all_units)
+            forgotten: list[str] = []
+            for _request_unit_id, target_terms in forget_targets:
+                for term in target_terms:
+                    if len(term) >= 3 and term not in forgotten:
+                        forgotten.append(term)
+            safe_units = _suppress_forgotten(all_units, forget_targets)
+            cancelled = [u for u in all_units if _is_cancelled_unit(u)]
+            shown_ids = {u["unit_id"] for u in candidates[:8]}
+            commitments = _upcoming_commitments(safe_units, shown_ids)
+            highlight_exclude = shown_ids | {u["unit_id"] for u in commitments}
+            highlights = _recent_user_highlights(safe_units, highlight_exclude) if broad else []
+
+            trace.append({
+                "step": "memory_query",
+                "terms": terms,
+                "broad": broad,
+                "recency": recency,
+                "candidates": len(candidates),
+                "commitments": len(commitments),
+                "cancelled": len(cancelled),
+                "forgotten": forgotten[:12],
+            })
+
+            # 2. Refuse anything the user asked us to forget.
+            lowered = request.lower()
+            leaked = [t for t in forgotten if t.lower() in lowered]
+            if leaked:
+                trace.append({"step": "forget_suppression", "matched": leaked})
+                return {
+                    "reply": "I can't act on that - you asked me to forget about "
+                             + ", ".join(leaked[:3]) + ".",
+                    "trace": trace,
+                }
+
+            context = _memory_context(candidates, cancelled, forgotten, commitments, highlights)
+
+            # 3. Fetch only the schemas we need (?apps=...).
+            apps = _apps_for_request(world.get("apps"), candidates, request)
+            tools_url = _text(world.get("tools_url"))
+            schemas = _fetch_tool_schemas(tools_url, apps)
+            tool_names = [
+                _text(t.get("function", {}).get("name"))
+                for t in schemas if isinstance(t.get("function"), dict)
+            ]
+            trace.append({
+                "step": "tool_selection",
+                "apps": apps,
+                "tools": [n for n in tool_names if n],
+            })
+
+        # 4. Run the tool loop (max 12 calls), or answer from memory if we have
+        #    no usable tools.
+        if tools_url and schemas:
+            reply = self._run_tool_loop(
+                request, now_iso, context, tools_url, schemas, set(tool_names), trace
+            )
+        else:
+            reply = self._memory_only_reply(candidates, cancelled, commitments)
+            trace.append({"step": "no_tools", "reason": "no tools_url or schemas"})
+
+        if not reply:
+            reply = "I checked your memory but had nothing to act on."
+        trace.append({"step": "done", "reply": _clip(reply, 300)})
+        return {"reply": reply, "trace": trace}
+
+    def _memory_only_reply(self, candidates: list[dict], cancelled: list[dict],
+                           commitments: list[dict] | None = None) -> str:
+        """Fallback reply when the world offers no usable tools."""
+        if candidates:
+            top = candidates[0]
+            return f"From memory: {_clip(_text(top.get('text')), 200)}"
+        if commitments:
+            top = commitments[0]
+            return f"From memory (a commitment): {_clip(_text(top.get('text')), 200)}"
+        return "I don't have anything in memory relevant to that."
+
+    def _run_tool_loop(self, request: str, now_iso: str, context: str,
+                       tools_url: str, schemas: list[dict], tool_names: set,
+                       trace: list[dict]) -> str:
+        """Look-before-you-write tool loop. At most ACT_MAX_CALLS model calls."""
+        base = tools_url.rstrip("/")
+        tools_text = _format_tool_schemas(schemas) or ", ".join(sorted(n for n in tool_names if n))
+        messages = [
+            {"role": "system", "content": ACT_SYSTEM_PROMPT},
+            {"role": "user", "content": (
+                f"CURRENT TIME: {now_iso}\nREQUEST: {request}\n\n"
+                f"MEMORY:\n{context or '(nothing relevant)'}\n\n"
+                f"AVAILABLE TOOLS:\n{tools_text}"
+            )},
+        ]
+
+        for _ in range(ACT_MAX_CALLS):
+            try:
+                raw = self.llm_fn(messages, max_tokens=400, temperature=0.1,
+                                  timeout=ACT_TIMEOUT)
+            except Exception as exc:
+                trace.append({"step": "act_model_error",
+                              "error": f"{type(exc).__name__}: {exc}"})
+                return ""
+
+            decision = _parse_act_decision(raw)
+            if decision is None:
+                trace.append({"step": "act_bad_reply", "raw": _clip(_text(raw), 200)})
+                return ""
+            if decision.get("done"):
+                return _text(decision.get("reply")).strip()
+
+            tool = _text(decision.get("tool")).strip()
+            args = decision.get("args") if isinstance(decision.get("args"), dict) else {}
+            if tool not in tool_names:
+                trace.append({"step": "act_unknown_tool", "tool": tool})
+                return ""
+
+            result = self._call_tool(base, tool, args, trace)
+            messages.append({"role": "assistant",
+                             "content": json.dumps(decision, ensure_ascii=False)})
+            messages.append({"role": "user", "content":
+                             f"RESULT of {tool}: "
+                             + _clip(json.dumps(result, ensure_ascii=False, default=str), 1500)})
+
+        trace.append({"step": "act_call_limit", "limit": ACT_MAX_CALLS})
+        return ""
+
+    def _call_tool(self, base: str, tool: str, args: dict, trace: list[dict]):
+        """POST {tools_url}/<tool> with the JSON arguments."""
+        try:
+            data = _http_post_json(f"{base}/{tool}", args)
+        except Exception as exc:
+            trace.append({"step": "tool_error", "tool": tool,
+                          "error": f"{type(exc).__name__}: {exc}"})
+            return {"error": str(exc)}
+        result = data.get("result", data) if isinstance(data, dict) else data
+        trace.append({
+            "step": "tool_call",
+            "tool": tool,
+            "args": args,
+            "result": _clip(json.dumps(result, ensure_ascii=False, default=str), 200),
+        })
+        return result

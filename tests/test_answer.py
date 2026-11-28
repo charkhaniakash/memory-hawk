@@ -375,5 +375,64 @@ class AnswerTest(unittest.TestCase):
         self.assertNotIn("not valid json", result["answer"])
 
 
+    # -- pending to-dos / generalization ------------------------------------
+    def test_no_persona_specific_words_in_cues(self) -> None:
+        """The cue lists must not hardcode one persona's names/places."""
+        blob = " ".join(memory._IMPORTANCE_TERMS).lower()
+        for syn in memory._SYNONYMS.values():
+            blob += " " + " ".join(syn).lower()
+        for word in ("jaipur", "shah", "cricket", "peanuts", "blr"):
+            self.assertNotIn(word, blob)
+
+    def test_pending_question_surfaces_pending_todos(self) -> None:
+        """'Anything left/pending' must surface pending to-dos even when the
+        wording doesn't overlap the question terms."""
+        self.ms.add_message({
+            "id": "m002", "ts": "2026-11-02T09:00:00+05:30", "type": "chat",
+            "turns": [{"role": "user",
+                       "content": "Mom called about the trip. I need to book tickets and buy a gift."}]})
+        self.ms.add_message({
+            "id": "m010", "ts": "2026-11-03T09:00:00+05:30", "type": "chat",
+            "turns": [{"role": "user", "content": "The weather is nice today."}]})
+
+        conn = self.ms.store.conn
+        now = conn.execute(
+            "SELECT ts_utc FROM messages ORDER BY ingest_seq DESC LIMIT 1"
+        ).fetchone()["ts_utc"]
+
+        for question in ("Anything left to sort out?",
+                         "Is there anything still pending?",
+                         "What's still on my plate?"):
+            cands, _terms, _broad, _recency = memory._retrieve(conn, question, now)
+            self.assertTrue(cands, f"no candidates for {question!r}")
+            self.assertEqual(cands[0]["message_id"], "m002",
+                             f"pending to-do not top for {question!r}: "
+                             f"{[c['message_id'] for c in cands[:3]]}")
+
+    def test_answer_pending_todo_is_retrievable(self) -> None:
+        """A pending to-do is packed and citable for a 'left/pending' question."""
+        self.ms.add_message({
+            "id": "m002", "ts": "2026-11-02T09:00:00+05:30", "type": "chat",
+            "turns": [{"role": "user",
+                       "content": "I need to book tickets and buy a gift for the trip."}]})
+        self.ms.add_message({
+            "id": "m010", "ts": "2026-11-03T09:00:00+05:30", "type": "chat",
+            "turns": [{"role": "user", "content": "The weather is nice today."}]})
+
+        original = self.ms.llm_fn
+        self.ms.llm_fn = lambda *a, **k: json.dumps({
+            "answer": "You still need to buy a gift and book tickets.",
+            "evidence": [{"message_id": "m002", "speaker": "user", "role": "user_direct"}],
+            "unknown": False,
+        })
+        try:
+            result = self.ms.answer("Anything left to sort out?")
+        finally:
+            self.ms.llm_fn = original
+
+        self.assertFalse(result["unknown"])
+        self.assertIn("m002", [e["message_id"] for e in result["evidence"]])
+
+
 if __name__ == "__main__":
     unittest.main()
