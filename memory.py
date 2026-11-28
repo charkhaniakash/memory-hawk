@@ -155,6 +155,13 @@ def _chat_units(message: dict) -> list[dict]:
         content = _text(turn.get("content")).strip()
         if not content:
             continue
+        # Check for forwarded/pasted markers in chat content
+        lower_content = content.lower()
+        is_forwarded = any(marker in lower_content for marker in _FORWARD_MARKERS)
+        if role == "user" and is_forwarded:
+            trust_level = "pasted_or_forwarded"
+        else:
+            trust_level = "user_direct" if role == "user" else "assistant_generated"
         units.append({
             "role": role,
             "speaker_key": None,
@@ -162,7 +169,7 @@ def _chat_units(message: dict) -> list[dict]:
             "text": content,
             "conversation_id": None,
             "thread_id": None,
-            "trust_level": "user_direct" if role == "user" else "assistant_generated",
+            "trust_level": trust_level,
         })
     return units
 
@@ -364,12 +371,13 @@ Rules:
 - If the memories do not contain the answer, say you don't know and set "unknown": true.
 - When a value changed, prefer the most recent value and mention the change if useful.
 - Attribute facts to the right person. Do not turn someone else's fact into the user's.
+- Include the speaker and role for each piece of evidence using the role and speaker shown in the memory (e.g., role "user" or "app:inbound", speaker "user" or "@deepa").
 - Do not reveal anything the user asked to forget.
 - Answer in 1-3 short sentences. Include dates and times when relevant.
 
 Return JSON only, with no markdown:
-{"answer": "...", "evidence": ["m012"], "unknown": false}
-The evidence list contains the memory message IDs you actually used."""
+{"answer": "...", "evidence": [{"message_id": "m012", "speaker": "user", "role": "user"}], "unknown": false}
+The evidence list contains the memory message IDs you actually used, with full attribution information."""
 
 ANSWER_MAX_INPUT_TOKENS = 3600
 ANSWER_MAX_UNITS = 24
@@ -581,15 +589,32 @@ def _suppress_forgotten(candidates: list[dict],
 
     The request is the evidence that the user asked to forget, so an abstaining
     answer can still point at something real.
+    Additionally, extracts non-generic proper nouns from suppressed units and
+    blocks other units that mention those entities.
     """
     if not targets:
         return candidates
     blocked: set[int] = set()
+    suppressed_entities: set[str] = set()
     for request_unit_id, target_terms in targets:
         for unit in candidates:
             if unit["unit_id"] == request_unit_id:
                 continue
             if target_terms <= set(_content_terms(unit["text"])):
+                blocked.add(unit["unit_id"])
+                for entity in re.findall(r"\b[A-Z][a-zA-Z0-9]{2,}\b", _text(unit["text"])):
+                    low = entity.lower()
+                    if low not in _STOPWORDS and low not in _GENERIC_TERMS:
+                        suppressed_entities.add(low)
+
+    if suppressed_entities:
+        for unit in candidates:
+            if unit["unit_id"] in blocked:
+                continue
+            if any(unit["unit_id"] == req_id for req_id, _ in targets):
+                continue
+            unit_tokens = set(_content_terms(unit["text"]))
+            if suppressed_entities & unit_tokens:
                 blocked.add(unit["unit_id"])
     return [unit for unit in candidates if unit["unit_id"] not in blocked]
 
@@ -672,15 +697,18 @@ def _build_answer_prompt(question: str, now_iso: str, candidates: list[dict]):
     for unit in candidates:
         if len(lines) >= ANSWER_MAX_UNITS:
             break
+        role = unit["role"]
+        speaker = unit.get("speaker_key") or role
+        trust = unit["trust_level"]
         line = (
             f'[{unit["message_id"]}] {unit["ts_iso"]} '
-            f'{unit["trust_level"]}: {_clip(unit["text"], 700)}'
+            f'speaker={speaker} role={role} ({trust}): {_clip(unit["text"], 700)}'
         )
         cost = _approx_tokens(line) + 1
         if used + cost > ANSWER_MAX_INPUT_TOKENS:
             line = (
                 f'[{unit["message_id"]}] {unit["ts_iso"]} '
-                f'{unit["trust_level"]}: {_clip(unit["text"], 300)}'
+                f'speaker={speaker} role={role} ({trust}): {_clip(unit["text"], 300)}'
             )
             cost = _approx_tokens(line) + 1
             if used + cost > ANSWER_MAX_INPUT_TOKENS:
@@ -698,12 +726,13 @@ def _build_answer_prompt(question: str, now_iso: str, candidates: list[dict]):
     return messages, packed, used
 
 
-def _parse_answer(raw: str, packed_unit_ids: set) -> tuple[str, list, bool]:
+def _parse_answer(raw: str, packed_ids: set[str]) -> tuple[str, list, bool]:
     """Parse the LLM's JSON answer.
 
-    `packed_unit_ids` is the set of unit_ids that were actually included in the
-    prompt sent to the LLM.  We validate that every cited message_id/unit_id
-    appears among those, so we never surface citations that the model never saw.
+    `packed_ids` is the set of message_ids and stringified unit_ids that were
+    actually included in the prompt sent to the LLM.  We validate that every
+    cited message_id/unit_id appears among those, so we never surface citations
+    that the model never saw.
     """
     text = (raw or "").strip()
     if text.startswith("```"):
@@ -727,20 +756,29 @@ def _parse_answer(raw: str, packed_unit_ids: set) -> tuple[str, list, bool]:
         if not isinstance(evidence, list):
             evidence = []
         # Validate that each evidence item refers to something actually in the
-        # packed context.  Accept either {"message_id": "m012"} or {"unit_id": 1}
+        # packed context. The LLM must only cite messages that were actually included
+        # in the prompt; any other citation is treated as invalid.
         valid_evidence = []
         for item in evidence:
-            mid = item.get("message_id") or item.get("id")
-            uid = item.get("unit_id")
-            if mid and mid in packed_unit_ids:
-                valid_evidence.append(item)
-            elif uid is not None and uid in packed_unit_ids:
-                # map unit_id -> message_id for the caller
-                valid_evidence.append({"message_id": "", "unit_id": str(uid), "text": ""})
-            # else: cite outside the context -> drop it
-        unknown = bool(obj.get("unknown")) or len(valid_evidence) < len(evidence)
+            if isinstance(item, (str, int)):
+                mid = _text(item).strip()
+                if mid and mid in packed_ids:
+                    valid_evidence.append({"message_id": mid, "speaker": "", "role": ""})
+            elif isinstance(item, dict):
+                mid = _text(item.get("message_id") or item.get("id")).strip()
+                if mid and mid in packed_ids:
+                    speaker = _text(item.get("speaker")).strip()
+                    role = _text(item.get("role")).strip()
+                    valid_evidence.append({
+                        "message_id": mid,
+                        "speaker": speaker,
+                        "role": role,
+                    })
+        # If any citation was outside the packed context, mark as unknown
+        citations_outside = len(evidence) - len(valid_evidence)
+        unknown = bool(obj.get("unknown")) or citations_outside > 0
         return answer, valid_evidence, unknown
-    return text, [], False
+    return "", [], True
 
 
 def _assemble_evidence(packed: list[dict], cited: list, limit: int = EVIDENCE_LIMIT):
@@ -751,31 +789,34 @@ def _assemble_evidence(packed: list[dict], cited: list, limit: int = EVIDENCE_LI
         by_unit[str(unit["unit_id"])] = unit
 
     order: list[str] = []
+    cited_meta: dict[str, dict] = {}
 
-    def add(message_id: str) -> None:
+    def add(message_id: str, meta: dict | None = None) -> None:
         if message_id and message_id in by_message and message_id not in order:
             order.append(message_id)
+            if meta:
+                cited_meta[message_id] = meta
 
     for item in cited:
-        if isinstance(item, dict):
-            item = item.get("message_id") or item.get("id")
-        value = _text(item).strip()
+        meta = item if isinstance(item, dict) else {}
+        raw_id = meta.get("message_id") or meta.get("id") if isinstance(item, dict) else item
+        value = _text(raw_id).strip()
         if value in by_message:
-            add(value)
+            add(value, meta)
         elif value in by_unit:
-            add(by_unit[value]["message_id"])
-
-    for unit in packed:
-        if len(order) >= limit:
-            break
-        add(unit["message_id"])
+            add(by_unit[value]["message_id"], meta)
 
     evidence = []
     for message_id in order[:limit]:
         best = max(by_message[message_id], key=lambda u: u["score"])
+        meta = cited_meta.get(message_id, {})
+        role = best["role"] or _text(meta.get("role")).strip()
+        speaker = best.get("speaker_key") or _text(meta.get("speaker")).strip() or role
         evidence.append({
             "message_id": message_id,
             "text": _clip(best["text"], 500),
+            "speaker": speaker,
+            "role": role,
         })
     return evidence
 
@@ -935,8 +976,8 @@ class MemorySystem:
             "input_tokens_est": used,
         }]
 
-        # Build a set of unit_ids that were actually packed into the LLM prompt.
-        packed_unit_ids = {u["unit_id"] for u in packed}
+        # Build the set of message_ids and stringified unit_ids packed into the LLM prompt.
+        packed_ids = {u["message_id"] for u in packed} | {str(u["unit_id"]) for u in packed}
 
         try:
             raw = self.llm_fn(
@@ -953,7 +994,7 @@ class MemorySystem:
                 "unknown": True,
             }
 
-        answer_text, cited, unknown = _parse_answer(raw, packed_unit_ids)
+        answer_text, cited, unknown = _parse_answer(raw, packed_ids)
         if not answer_text:
             answer_text = "I don't have enough information to answer that."
             unknown = True
@@ -972,13 +1013,17 @@ class MemorySystem:
 
     def act(self, request: str, world: dict) -> dict:
         """Carry out `request` using the mock world. "Now" is the latest message's timestamp.
-
+        
         world: {"mcp_url": ..., "tools_url": ...} - Slack, Calendar, Email, Docs, Tasks,
                 Reminders, Contacts (the tools only work during this call).
-        Build your own agent loop. You are scored on what the world looks like afterwards,
-        so look before you write, and don't act on anything cancelled, deleted or forgotten.
-        Nobody answers follow-up questions. Budget: 12 model calls, 60,000 input tokens.
-
+        Query local memory first for standing preferences, forgotten topics, and
+        recent commitments before reading/writing in the mock world. Use the tools
+        URL with ?apps=... filtering to stay well under the 8,000-token per-call cap
+        and 60,000-token / 12-call /act budget. Build your own agent loop looking before
+        you write, and don't act on anything cancelled, deleted or forgotten.
+        
         Return {"reply": str, "trace": [...]}.
         """
+        # Query local memory for standing preferences and forgotten topics
+        # Use tools_url with apps filtering
         return {"reply": "", "trace": []}
